@@ -1,0 +1,187 @@
+#!/bin/bash
+mkdir -p server client
+
+# --- SERVER SETUP ---
+cd server
+npm init -y
+npm install express sqlite3 cors jsonwebtoken bcryptjs
+
+cat > index.js <<'EOF'
+const express = require('express');
+const sqlite3 = require('sqlite3').verbose();
+const cors = require('cors');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+require('dotenv').config();
+
+const app = express();
+app.use(express.json());
+app.use(cors());
+
+const SECRET = process.env.JWT_SECRET || 'secret123';
+const ADMIN_USER = process.env.ADMIN_USERNAME || 'admin';
+const ADMIN_PASS = process.env.ADMIN_PASSWORD || 'adminpass';
+
+const db = new sqlite3.Database('data.db');
+db.serialize(() => {
+  db.run(`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT, password TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS brands(id INTEGER PRIMARY KEY, name TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS dealers(id INTEGER PRIMARY KEY, name TEXT, emirate TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, brand_id INTEGER, name TEXT, type TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS listings(id INTEGER PRIMARY KEY, model_id INTEGER, dealer_id INTEGER, price REAL)`);
+
+  db.run(`INSERT OR IGNORE INTO brands(id,name) VALUES (1,'Toyota'),(2,'BMW'),(3,'Tesla')`);
+  db.run(`INSERT OR IGNORE INTO dealers(id,name,emirate) VALUES (1,'Masaood','Abu Dhabi'),(2,'Al-Futtaim','Dubai')`);
+  db.run(`INSERT OR IGNORE INTO models(id,brand_id,name,type) VALUES (1,1,'Corolla','Petrol'),(2,2,'X5','Diesel'),(3,3,'Model 3','EV')`);
+  db.run(`INSERT OR IGNORE INTO listings(id,model_id,dealer_id,price) VALUES (1,1,1,80000),(2,2,2,250000),(3,3,2,180000)`);
+});
+
+const hashed = bcrypt.hashSync(ADMIN_PASS, 8);
+db.run(`INSERT OR IGNORE INTO users(id,username,password) VALUES (1,?,?)`, [ADMIN_USER, hashed]);
+
+function verifyToken(req, res, next) {
+  const token = req.headers['authorization'];
+  if (!token) return res.status(403).json({ error: 'No token provided.' });
+  jwt.verify(token.split(' ')[1], SECRET, (err, decoded) => {
+    if (err) return res.status(500).json({ error: 'Failed to authenticate token.' });
+    req.userId = decoded.id;
+    next();
+  });
+}
+
+app.post('/api/login', (req,res)=>{
+  const {username,password} = req.body;
+  db.get(`SELECT * FROM users WHERE username=?`, [username], (err,user)=>{
+    if(err||!user) return res.status(400).json({error:'User not found'});
+    const valid = bcrypt.compareSync(password, user.password);
+    if(!valid) return res.status(401).json({error:'Invalid password'});
+    const token = jwt.sign({id:user.id}, SECRET, {expiresIn:'1h'});
+    res.json({token});
+  });
+});
+
+app.get('/api/listings', (req,res)=>{
+  db.all(`SELECT listings.id, models.name as model, dealers.name as dealer, listings.price 
+          FROM listings 
+          JOIN models ON listings.model_id=models.id 
+          JOIN dealers ON listings.dealer_id=dealers.id`, [], (err,rows)=>{
+    if(err) res.status(500).json({error:err.message});
+    else res.json(rows);
+  });
+});
+
+app.post('/api/listings', verifyToken, (req,res)=>{
+  const {model_id,dealer_id,price} = req.body;
+  db.run(`INSERT INTO listings(model_id,dealer_id,price) VALUES (?,?,?)`, [model_id,dealer_id,price], function(err){
+    if(err) res.status(500).json({error:err.message});
+    else res.json({id:this.lastID});
+  });
+});
+
+app.delete('/api/listings/:id', verifyToken, (req,res)=>{
+  db.run(`DELETE FROM listings WHERE id=?`, [req.params.id], function(err){
+    if(err) res.status(500).json({error:err.message});
+    else res.json({deleted:this.changes});
+  });
+});
+
+setInterval(()=>{
+  db.run(`UPDATE listings SET price = price * (1 + (RANDOM()%5 - 2)/100)`);
+  console.log("Updated prices");
+},60000);
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, ()=>console.log("Server running on port "+PORT));
+EOF
+cd ..
+
+# --- CLIENT SETUP ---
+cd client
+npm create vite@latest . -- --template react
+npm install axios
+cat > src/App.jsx <<'EOF'
+import { useEffect, useState } from "react";
+import axios from "axios";
+
+export default function App(){
+  const [listings,setListings] = useState([]);
+  const [model,setModel] = useState("");
+  const [dealer,setDealer] = useState("");
+  const [price,setPrice] = useState("");
+  const [token,setToken] = useState("");
+  const [user,setUser] = useState({username:"",password:""});
+
+  useEffect(()=>{ fetchListings(); },[]);
+
+  const fetchListings=()=> axios.get(import.meta.env.VITE_API+"/api/listings").then(r=>setListings(r.data));
+
+  const login=()=> axios.post(import.meta.env.VITE_API+"/api/login", user)
+    .then(r=>setToken(r.data.token)).catch(()=>alert("Login failed"));
+
+  const addListing=()=> axios.post(import.meta.env.VITE_API+"/api/listings",
+    {model_id:model,dealer_id:dealer,price:price},
+    {headers:{Authorization:"Bearer "+token}})
+    .then(()=>fetchListings()).catch(()=>alert("Error"));
+
+  const delListing=id=>axios.delete(import.meta.env.VITE_API+"/api/listings/"+id,
+    {headers:{Authorization:"Bearer "+token}})
+    .then(()=>fetchListings());
+
+  return (
+    <div style={{margin:"20px"}}>
+      <h1>UAE Auto Market</h1>
+      <h3>Login</h3>
+      <input placeholder="Username" onChange={e=>setUser({...user,username:e.target.value})}/>
+      <input type="password" placeholder="Password" onChange={e=>setUser({...user,password:e.target.value})}/>
+      <button onClick={login}>Login</button>
+
+      <h3>Listings</h3>
+      <table border="1" cellPadding="8">
+        <thead><tr><th>Model</th><th>Dealer</th><th>Price</th><th>Action</th></tr></thead>
+        <tbody>
+          {listings.map(l=>
+            <tr key={l.id}>
+              <td>{l.model}</td><td>{l.dealer}</td><td>{l.price}</td>
+              <td>{token && <button onClick={()=>delListing(l.id)}>Delete</button>}</td>
+            </tr>)}
+        </tbody>
+      </table>
+
+      {token && <>
+        <h3>Add Listing</h3>
+        <input placeholder="Model ID" onChange={e=>setModel(e.target.value)}/>
+        <input placeholder="Dealer ID" onChange={e=>setDealer(e.target.value)}/>
+        <input placeholder="Price" onChange={e=>setPrice(e.target.value)}/>
+        <button onClick={addListing}>Add</button>
+      </>}
+    </div>
+  );
+}
+EOF
+cat > .env <<'EOF'
+VITE_API=http://localhost:5000
+EOF
+cd ..
+
+# --- RENDER CONFIG ---
+cat > render.yaml <<'EOF'
+services:
+  - type: web
+    name: uae-auto-app-server
+    env: node
+    buildCommand: cd server && npm install
+    startCommand: cd server && node index.js
+    envVars:
+      - key: JWT_SECRET
+        value: change_this
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        value: adminpass
+  - type: static
+    name: uae-auto-app-client
+    buildCommand: cd client && npm install && npm run build
+    staticPublishPath: client/dist
+EOF
+
+echo "✅ UAE Auto App created successfully!"
